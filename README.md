@@ -1,8 +1,39 @@
 # codex-keyboard-lightNote
 
-基于 Rust 的 Codex 键盘状态灯，通过 CHERRY RGB 键盘显示主会话、子代理、等待输入与多会话 Spectrum 状态。
+基于 Rust 的 Codex 键盘状态灯，支持 Windows 和 Ubuntu，适用于 USB 连接的 CHERRY MX BOARD 3.0S RGB（`046a:0079`）。两端共享状态机、灯效报文、分区和亮度设置，详见[日常行为](#日常行为)。
 
-## 仓库内容与本机部署
+## Windows 安装与更新
+
+准备 Windows 10/11 x64、Rust stable 的 MSVC 工具链、含 C++ 桌面开发工具及 Windows SDK 的 Visual Studio Build Tools、Python 3.10+ 和 Codex。请确认 PowerShell 能直接找到 `cargo`、`python` 和 `codex`。在本地固定目录克隆仓库后，进入项目根目录执行以下命令。
+
+```powershell
+cargo build --release --locked --manifest-path rust/Cargo.toml
+.\install_windows.ps1
+.\bin\codex-keyboard.exe status
+```
+
+安装脚本将程序复制到项目下的 `bin`，启动隐藏的后台进程，在当前用户的“启动”文件夹创建 `Codex Keyboard LightNote.lnk`。它通过 Codex app-server 合并并核对 9 个用户级 Hook 的信任状态，修改已有配置前会在同目录备份。更新时重新构建并运行安装脚本。请保留项目目录，Hook 和快捷方式均使用绝对路径。已打开的桌面会话可能缓存旧配置，首次安装后请在方便时完全退出并重新打开 Codex。
+
+Codex Hook → 本地套接字 → Rust 状态机 → Windows HID → 键盘回包校验
+
+- Windows 使用系统自带的 `winsqlite3`，默认读取 `%USERPROFILE%\.codex` 下的会话索引和日志。支持 `CODEX_HOME`。同步提问按调用 ID 配对，异步提问通过包含问题的 `AgentMessage` 识别，同轮后续 `UserMessage` 到达或回合结束时清除等待状态。
+- 仅打开接口 `MI_01` 下 Usage Page 为 `0xFF1C`、Usage 为 `0x0092` 且输入、输出均为 64 字节的唯一集合。多个匹配或设备离线时保留服务并自动重试。每个报文的第一个字节已经是报告 ID，不额外补零。
+- 运行数据默认存放在 `%LOCALAPPDATA%\codex-keyboard-lightNote`，可通过 `CODEX_KEYBOARD_ROOT` 覆盖。服务与 Hook 要使用相同的本地短路径，避免超过 Windows AF_UNIX 的路径上限。状态中的 `dry_run` 应为 `false`，`device_error` 为空表示当前没有设备错误。日志中的 `written` 是已收到匹配回包的字节数，无法代替目视检查。
+
+查看最近的灯效切换，或在服务停止后手动恢复运行。
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\codex-keyboard-lightNote\events.jsonl" -Tail 5
+Start-Process -FilePath .\bin\codex-keyboard.exe -ArgumentList daemon -WindowStyle Hidden
+```
+
+要停用自动切换，请在任务管理器中结束该目录的 `codex-keyboard.exe`，从 `shell:startup` 移除上述快捷方式，并在 Codex 的 `/hooks` 中停用指向该程序的 9 个命令。仅停止进程时，Hook 仍会暂存事件。原有 Linux 安装、手动灯效和回滚脚本仅适用于对应的 Linux 环境。
+
+### Windows 验证记录
+
+2026-12-19，Windows x64 上 21 项 Rust 单测通过，Linux x64 目标通过交叉编译检查。本机 Codex CLI `0.179.0-alpha.5.1` 的真实回合触发了 `UserPromptSubmit`、`Stop`、`SessionEnd`。服务依次写入运行蓝、完成绿，约 5 秒后恢复 Single Key，每次均收到完整匹配的 64 字节 HID 回包。桌面端重启后的会话、实际颜色、重插及重新登录仍待实测。
+
+## Ubuntu 部署与历史记录
 
 仓库保留 Rust 源码、依赖锁文件、Python 兼容与辅助脚本、部署配置和验证文档。`.gitignore` 排除运行日志、会话状态、IPC/锁文件、待处理事件、编译缓存、生产二进制、本机 Rust 启用标记和 `rollback-python` 回滚快照；这些本地文件不会因上传而删除。
 

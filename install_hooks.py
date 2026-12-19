@@ -14,18 +14,26 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import select
+from queue import Empty, Queue
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime
+from threading import Thread
 from typing import Any
 
 
-ROOT = Path("/home/pyl/.codex/codex-keyboard-prototype")
-HOOK_COMMAND = "/home/pyl/.codex/codex-keyboard-prototype/bin/codex-keyboard hook"
+if os.name == "nt":
+    ROOT = Path(__file__).resolve().parent
+    HOOK_BINARY = ROOT / "bin" / "codex-keyboard.exe"
+    # Codex 的 PowerShell 需要调用运算符，单引号内的单引号须加倍。
+    HOOK_COMMAND = "& '" + str(HOOK_BINARY).replace("'", "''") + "' hook"
+else:
+    ROOT = Path("/home/pyl/.codex/codex-keyboard-prototype")
+    HOOK_BINARY = ROOT / "bin" / "codex-keyboard"
+    HOOK_COMMAND = f"{HOOK_BINARY} hook"
 EVENTS = (
     "UserPromptSubmit",
     "PermissionRequest",
@@ -61,8 +69,11 @@ class AppServer:
             stderr=subprocess.PIPE,
         )
         self._next_id = 1
-        self._stdout_buffer = b""
+        self._stdout_lines: Queue[bytes] = Queue()
         self._stderr_tail = b""
+        # Windows 的 select 不能等待匿名管道。分别读取两个流，保留请求超时。
+        Thread(target=self._read_stdout, daemon=True).start()
+        Thread(target=self._read_stderr, daemon=True).start()
 
     def __enter__(self) -> "AppServer":
         self.request(
@@ -112,17 +123,28 @@ class AppServer:
                 raise InstallError(
                     f"app-server 调用 {method} 超时：{self._stderr_message()}"
                 )
-            for message in self._read_messages(remaining):
-                if message.get("id") != request_id:
-                    continue
-                if "error" in message:
-                    raise InstallError(
-                        f"app-server 调用 {method} 失败：{message['error']}"
-                    )
-                result = message.get("result")
-                if not isinstance(result, dict):
-                    raise InstallError(f"app-server 调用 {method} 返回了无效结果")
-                return result
+            try:
+                raw_line = self._stdout_lines.get(timeout=remaining)
+            except Empty:
+                continue
+            if not raw_line:
+                raise InstallError(f"app-server 提前退出：{self._stderr_message()}")
+            if not raw_line.strip():
+                continue
+            try:
+                message = json.loads(raw_line)
+            except json.JSONDecodeError as exc:
+                raise InstallError("app-server 输出了无效 JSON-RPC 消息") from exc
+            if not isinstance(message, dict) or message.get("id") != request_id:
+                continue
+            if "error" in message:
+                raise InstallError(
+                    f"app-server 调用 {method} 失败：{message['error']}"
+                )
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise InstallError(f"app-server 调用 {method} 返回了无效结果")
+            return result
 
     def _send(self, payload: dict[str, Any]) -> None:
         if not self._process.stdin:
@@ -137,32 +159,16 @@ class AppServer:
                 f"app-server 已退出：{self._stderr_message()}"
             ) from exc
 
-    def _read_messages(self, timeout: float) -> list[dict[str, Any]]:
-        if not self._process.stdout or not self._process.stderr:
-            raise InstallError("app-server 输出流不可用")
-        stdout_fd = self._process.stdout.fileno()
-        stderr_fd = self._process.stderr.fileno()
-        readable, _, _ = select.select([stdout_fd, stderr_fd], [], [], timeout)
-        messages: list[dict[str, Any]] = []
-        for fd in readable:
-            chunk = os.read(fd, 65536)
-            if not chunk and fd == stdout_fd:
-                raise InstallError(f"app-server 提前退出：{self._stderr_message()}")
-            if fd == stderr_fd:
-                self._stderr_tail = (self._stderr_tail + chunk)[-8192:]
-                continue
-            self._stdout_buffer += chunk
-            while b"\n" in self._stdout_buffer:
-                raw_line, self._stdout_buffer = self._stdout_buffer.split(b"\n", 1)
-                if not raw_line.strip():
-                    continue
-                try:
-                    message = json.loads(raw_line)
-                except json.JSONDecodeError as exc:
-                    raise InstallError("app-server 输出了无效 JSON-RPC 消息") from exc
-                if isinstance(message, dict):
-                    messages.append(message)
-        return messages
+    def _read_stdout(self) -> None:
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            self._stdout_lines.put(line)
+        self._stdout_lines.put(b"")
+
+    def _read_stderr(self) -> None:
+        assert self._process.stderr is not None
+        while chunk := self._process.stderr.read1(8192):
+            self._stderr_tail = (self._stderr_tail + chunk)[-8192:]
 
     def _stderr_message(self) -> str:
         text = self._stderr_tail.decode("utf-8", errors="replace").strip()
@@ -251,8 +257,9 @@ def write_hooks(path: Path, document: dict[str, Any]) -> None:
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary_path = Path(temporary)
     try:
-        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as file:
+            if os.name != "nt":
+                os.fchmod(fd, mode)
             file.write(encoded)
             file.flush()
             os.fsync(file.fileno())
@@ -268,7 +275,7 @@ def target_hooks(response: dict[str, Any], hooks_path: Path) -> dict[str, dict[s
     data = response.get("data")
     if not isinstance(data, list):
         raise InstallError("hooks/list 返回缺少 data 数组")
-    expected_path = str(hooks_path.resolve())
+    expected_path = hooks_path.resolve()
     selected: dict[str, dict[str, Any]] = {}
     for entry in data:
         if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
@@ -281,7 +288,7 @@ def target_hooks(response: dict[str, Any], hooks_path: Path) -> dict[str, dict[s
                 continue
             if hook.get("source") != "user":
                 continue
-            if hook.get("sourcePath") != expected_path:
+            if not hook.get("sourcePath") or Path(hook["sourcePath"]) != expected_path:
                 continue
             if hook.get("command") != HOOK_COMMAND:
                 continue
@@ -309,8 +316,9 @@ def trust_key_path(hook_key: str) -> str:
 
 
 def install() -> dict[str, Any]:
-    if not (ROOT / "keyboard.py").is_file():
-        raise InstallError(f"缺少 Hook 处理程序：{ROOT / 'keyboard.py'}")
+    handler = HOOK_BINARY if os.name == "nt" else ROOT / "keyboard.py"
+    if not handler.is_file():
+        raise InstallError(f"缺少 Hook 处理程序：{handler}")
     codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
     hooks_path = codex_home / "hooks.json"
     config_path = codex_home / "config.toml"

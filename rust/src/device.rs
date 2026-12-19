@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // 报文沿用已验证的 OpenRGB CHERRY 协议。
+use std::{fs::File, io};
+#[cfg(unix)]
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{self, OpenOptions},
+    io::{Read, Write},
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
     path::PathBuf,
 };
@@ -136,6 +138,7 @@ fn spectrum_color(seconds: f64) -> [u8; 3] {
         _ => [127, 0, falling],
     }
 }
+#[cfg(unix)]
 fn discover() -> io::Result<PathBuf> {
     let mut matches = Vec::new();
     for e in fs::read_dir("/sys/class/hidraw")? {
@@ -161,7 +164,6 @@ fn discover() -> io::Result<PathBuf> {
 }
 pub struct Device {
     file: Option<File>,
-    pub path: Option<PathBuf>,
     dry: bool,
     previous: Vec<[u8; 64]>,
 }
@@ -169,7 +171,6 @@ impl Device {
     pub fn new(dry: bool) -> Self {
         Self {
             file: None,
-            path: None,
             dry,
             previous: Vec::new(),
         }
@@ -177,7 +178,12 @@ impl Device {
     pub fn invalidate(&mut self) {
         self.previous.clear();
         self.file = None;
-        self.path = None;
+    }
+    #[cfg(windows)]
+    pub fn disconnected(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|f| !crate::windows_hid::connected(f))
     }
     pub fn set_frame(&mut self, packets: Vec<[u8; 64]>) -> io::Result<usize> {
         if self.dry {
@@ -185,15 +191,15 @@ impl Device {
             return Ok(0);
         }
         if self.file.is_none() {
-            let path = discover()?;
-            self.file = Some(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&path)?,
-            );
-            self.path = Some(path);
+            #[cfg(unix)]
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(discover()?)?;
+            #[cfg(windows)]
+            let file = crate::windows_hid::open()?;
+            self.file = Some(file);
         }
         let file = self.file.as_mut().unwrap();
         let mut written = 0;
@@ -201,34 +207,39 @@ impl Device {
             if self.previous.len() == packets.len() && self.previous.get(index) == Some(packet) {
                 continue;
             }
-            let n = file.write(packet)?;
-            if n != 64 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "HID 短写"));
-            }
-            let mut poll = libc::pollfd {
-                fd: file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
-            loop {
-                let timeout = deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_millis() as i32;
-                let rc = unsafe { libc::poll(&mut poll, 1, timeout) };
-                if rc <= 0 {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "HID 匹配响应超时"));
+            #[cfg(windows)]
+            crate::windows_hid::exchange(file, packet)?;
+            #[cfg(unix)]
+            {
+                let n = file.write(packet)?;
+                if n != 64 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "HID 短写"));
                 }
-                let mut reply = [0; 64];
-                let n = file.read(&mut reply)?;
-                if n == 64 && reply == *packet {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HID 未收到匹配响应",
-                    ));
+                let mut poll = libc::pollfd {
+                    fd: file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+                loop {
+                    let timeout = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as i32;
+                    let rc = unsafe { libc::poll(&mut poll, 1, timeout) };
+                    if rc <= 0 {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "HID 匹配响应超时"));
+                    }
+                    let mut reply = [0; 64];
+                    let n = file.read(&mut reply)?;
+                    if n == 64 && reply == *packet {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "HID 未收到匹配响应",
+                        ));
+                    }
                 }
             }
             written += 64;

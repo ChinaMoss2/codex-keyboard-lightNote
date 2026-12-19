@@ -1,19 +1,28 @@
 mod completion;
 mod device;
 mod state;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_hid;
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{OpenOptionsExt, PermissionsExt},
+    io::{AsRawFd, FromRawFd},
+    net::{UnixListener, UnixStream},
+};
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
-        io::{AsRawFd, FromRawFd},
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
+#[cfg(windows)]
+use windows::owner;
 
 fn now() -> f64 {
     SystemTime::now()
@@ -22,19 +31,27 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 fn root() -> PathBuf {
-    env::var_os("CODEX_KEYBOARD_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/home/pyl/.codex/codex-keyboard-prototype"))
+    if let Some(root) = env::var_os("CODEX_KEYBOARD_ROOT") {
+        return root.into();
+    }
+    #[cfg(windows)]
+    return PathBuf::from(env::var_os("LOCALAPPDATA").expect("缺少 LOCALAPPDATA"))
+        .join("codex-keyboard-lightNote");
+    #[cfg(unix)]
+    PathBuf::from("/home/pyl/.codex/codex-keyboard-prototype")
+}
+fn private_file() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
 }
 fn atomic(path: &Path, v: &Value) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut f = private_file().truncate(true).write(true).open(&tmp)?;
     f.write_all(serde_json::to_string(v)?.as_bytes())?;
+    drop(f);
     fs::rename(tmp, path)
 }
 fn log(root: &Path, name: &str, v: Value) {
@@ -42,20 +59,17 @@ fn log(root: &Path, name: &str, v: Value) {
     if fs::metadata(&p).map(|m| m.len() > 262144).unwrap_or(false) {
         let _ = fs::rename(&p, p.with_extension("previous.jsonl"));
     }
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(p)
-    {
+    if let Ok(mut f) = private_file().append(true).open(p) {
         let _ = writeln!(f, "{v}");
     }
 }
+#[cfg(unix)]
 fn proc_identity(pid: u32) -> Option<(u32, String)> {
     let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let fields: Vec<_> = s.rsplit_once(')')?.1.split_whitespace().collect();
     Some((fields.get(1)?.parse().ok()?, fields.get(19)?.to_string()))
 }
+#[cfg(unix)]
 fn owner() -> Value {
     let mut pid = unsafe { libc::getppid() } as u32;
     for _ in 0..24 {
@@ -141,6 +155,7 @@ fn hook(root: &Path) -> io::Result<()> {
             // 服务短暂不可用时保留精简事件，服务恢复后按序处理。
             let dir = root.join("pending");
             fs::create_dir_all(&dir)?;
+            #[cfg(unix)]
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
             if fs::read_dir(&dir)?.count() >= 256 {
                 return Err(io::Error::other("待处理事件已满"));
@@ -196,12 +211,13 @@ fn apply(root: &Path, sessions: &mut Value, message: &Value) {
         log(root, "hook-events.jsonl", v);
     }
 }
-fn watch_dev() -> io::Result<File> {
+#[cfg(unix)]
+fn watch_dev() -> io::Result<fs::File> {
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    let f = unsafe { File::from_raw_fd(fd) };
+    let f = unsafe { fs::File::from_raw_fd(fd) };
     let wd = unsafe {
         libc::inotify_add_watch(
             fd,
@@ -220,24 +236,34 @@ fn watch_dev() -> io::Result<File> {
 }
 fn daemon(root: &Path, dry: bool) -> io::Result<()> {
     fs::create_dir_all(root)?;
+    #[cfg(unix)]
     unsafe {
         libc::umask(0o077);
     }
+    #[cfg(unix)]
     let lock = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(root.join(".daemon.lock"))?;
+    #[cfg(unix)]
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::other("已有灯光服务运行"));
     }
+    #[cfg(windows)]
+    let _lock = windows::lock(root)?;
     let sock = root.join("control.sock");
-    if sock.exists() {
-        fs::remove_file(&sock)?;
+    if let Err(e) = fs::remove_file(&sock) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
     }
     let listener = UnixListener::bind(&sock)?;
     listener.set_nonblocking(true)?;
+    #[cfg(unix)]
     let mut watch = watch_dev()?;
+    #[cfg(windows)]
+    let mut check_device = Instant::now();
     let mut sessions = load(root)?;
     state::prune(&mut sessions, now());
     let pending = root.join("pending");
@@ -266,7 +292,7 @@ fn daemon(root: &Path, dry: bool) -> io::Result<()> {
     let mut last_error = String::new();
     let db = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap()).join(".codex"))
+        .unwrap_or_else(|| env::home_dir().expect("缺少用户主目录").join(".codex"))
         .join("state_5.sqlite");
     let mut reader = completion::CompletionReader::new(db);
     let mut maintenance = Instant::now();
@@ -336,6 +362,7 @@ fn daemon(root: &Path, dry: bool) -> io::Result<()> {
                         last_error = text;
                     }
                     dev.invalidate();
+                    last = None;
                     retry = Some(Instant::now() + Duration::from_secs(3));
                 }
             }
@@ -365,50 +392,71 @@ fn daemon(root: &Path, dry: bool) -> io::Result<()> {
             timeout = Some(timeout.unwrap_or(delay).min(delay));
         }
         let ms = timeout.map(|v| (v * 1000.0).ceil() as i32).unwrap_or(-1);
-        let mut fds = [
-            libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: watch.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(io::Error::last_os_error());
-        }
-        if fds[1].revents & libc::POLLIN != 0 {
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = watch.read(&mut buf) {
-                if n == 0 {
-                    break;
+        #[cfg(windows)]
+        let readable = {
+            let readable = windows::poll(&listener, ms)?;
+            if Instant::now() >= check_device {
+                check_device = Instant::now() + Duration::from_secs(3);
+                if dev.disconnected() {
+                    dev.invalidate();
+                    last = None;
+                    retry = None;
                 }
-                let mut offset = 0;
-                while offset + std::mem::size_of::<libc::inotify_event>() <= n {
-                    let e = unsafe {
-                        std::ptr::read_unaligned(
-                            buf[offset..].as_ptr().cast::<libc::inotify_event>(),
-                        )
-                    };
-                    let start = offset + std::mem::size_of::<libc::inotify_event>();
-                    let end = (start + e.len as usize).min(n);
-                    if buf[start..end].starts_with(b"hidraw") || e.mask & libc::IN_Q_OVERFLOW != 0 {
-                        dev.invalidate();
-                        last = None;
-                        retry = None;
+            }
+            readable
+        };
+        #[cfg(unix)]
+        let readable = {
+            let mut fds = [
+                libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: watch.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::last_os_error());
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = watch.read(&mut buf) {
+                    if n == 0 {
+                        break;
                     }
-                    offset = end;
+                    let mut offset = 0;
+                    while offset + std::mem::size_of::<libc::inotify_event>() <= n {
+                        let e = unsafe {
+                            std::ptr::read_unaligned(
+                                buf[offset..].as_ptr().cast::<libc::inotify_event>(),
+                            )
+                        };
+                        let start = offset + std::mem::size_of::<libc::inotify_event>();
+                        let end = (start + e.len as usize).min(n);
+                        if buf[start..end].starts_with(b"hidraw")
+                            || e.mask & libc::IN_Q_OVERFLOW != 0
+                        {
+                            dev.invalidate();
+                            last = None;
+                            retry = None;
+                        }
+                        offset = end;
+                    }
                 }
             }
-        }
-        if fds[0].revents & libc::POLLIN != 0 {
+            fds[0].revents & libc::POLLIN != 0
+        };
+        if readable {
             while let Ok((mut stream, _)) = listener.accept() {
+                #[cfg(windows)]
+                stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(Duration::from_millis(200)))?;
                 stream.set_write_timeout(Some(Duration::from_millis(200)))?;
                 let mut data = Vec::new();
@@ -427,7 +475,8 @@ fn daemon(root: &Path, dry: bool) -> io::Result<()> {
                         let effect = device::Effect::new(state::selected(&sessions), counts);
                         json!({"state":effect.state,"sessions":sessions,
                                 "running_parents":counts.0,"subagent_parents":counts.1,
-                                "main_spectrum":effect.main_spectrum,"numpad_spectrum":effect.numpad_spectrum})
+                                "main_spectrum":effect.main_spectrum,"numpad_spectrum":effect.numpad_spectrum,
+                                "dry_run":dry,"device_error":last_error})
                     }
                     Ok(v) => {
                         apply(root, &mut sessions, &v);

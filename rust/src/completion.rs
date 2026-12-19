@@ -13,7 +13,6 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
     marker::PhantomData,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     ptr::{self, NonNull},
 };
@@ -38,7 +37,8 @@ struct Sqlite3Statement {
 
 type SqliteDestructor = Option<unsafe extern "C" fn(*mut c_void)>;
 
-#[link(name = "sqlite3")]
+#[cfg_attr(unix, link(name = "sqlite3"))]
+#[cfg_attr(windows, link(name = "winsqlite3"))]
 extern "C" {
     fn sqlite3_open_v2(
         filename: *const c_char,
@@ -73,7 +73,7 @@ struct SqliteConnection {
 
 impl SqliteConnection {
     fn open_readonly(path: &Path) -> Option<Self> {
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
         let mut raw = ptr::null_mut();
         let result = unsafe {
             // `path` 在本次调用期间保持有效，SQLite 不会保留文件名指针。
@@ -208,12 +208,33 @@ struct FileIdentity {
     inode: u64,
 }
 
+fn file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // 路径固定，创建时间在追加日志时保持不变。
+        FileIdentity {
+            device: 0,
+            inode: metadata.creation_time(),
+        }
+    }
+}
+
 struct AgentCache {
     rollout_path: PathBuf,
     offset: u64,
     identity: Option<FileIdentity>,
     event: Option<CompletionEvent>,
-    input_pending: bool,
+    input_call: Option<String>,
+    async_question: bool,
 }
 
 impl AgentCache {
@@ -223,7 +244,8 @@ impl AgentCache {
             offset: 0,
             identity: None,
             event: None,
-            input_pending: false,
+            input_call: None,
+            async_question: false,
         }
     }
 
@@ -231,7 +253,8 @@ impl AgentCache {
         self.offset = 0;
         self.identity = Some(identity);
         self.event = None;
-        self.input_pending = false;
+        self.input_call = None;
+        self.async_question = false;
     }
 }
 
@@ -261,10 +284,8 @@ impl CompletionReader {
         let _ = now;
         let identity = std::fs::metadata(&self.database)
             .ok()
-            .map(|m| FileIdentity {
-                device: m.dev(),
-                inode: m.ino(),
-            });
+            .as_ref()
+            .map(file_identity);
         if identity != self.database_identity {
             self.connection = None;
             self.agents.clear();
@@ -278,7 +299,7 @@ impl CompletionReader {
             self.reconcile_active_agents(entry);
             self.discover_agents(parent, entry);
             let pending = self.agents.get(parent).is_some_and(|cache| {
-                cache.input_pending
+                (cache.input_call.is_some() || cache.async_question)
                     && entry
                         .get("state")
                         .and_then(Value::as_str)
@@ -500,10 +521,7 @@ fn completion_is_current(entry: &Value, agent: &str, event: &CompletionEvent) ->
 fn read_new_events(cache: &mut AgentCache) -> Option<CompletionEvent> {
     let mut stream = File::open(&cache.rollout_path).ok()?;
     let metadata = stream.metadata().ok()?;
-    let identity = FileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    };
+    let identity = file_identity(&metadata);
     if cache.identity != Some(identity) || metadata.len() < cache.offset {
         cache.reset(identity);
     }
@@ -522,47 +540,47 @@ fn read_new_events(cache: &mut AgentCache) -> Option<CompletionEvent> {
             break;
         }
         cache.offset = cache.offset.checked_add(read as u64)?;
-        observe_input_record(cache, &line);
-        if let Some(event) = parse_event(&line) {
-            let terminal = matches!(
-                event.kind,
-                EventKind::TaskStarted | EventKind::TaskComplete | EventKind::TurnAborted
-            );
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        observe_input_record(cache, &record);
+        if let Some(event) = parse_event(&record) {
             cache.event = Some(event);
-            if terminal {
-                cache.input_pending = false;
-            }
+            cache.input_call = None;
+            cache.async_question = false;
         }
     }
     cache.event.clone()
 }
 
-fn observe_input_record(cache: &mut AgentCache, line: &[u8]) {
-    let Ok(record) = serde_json::from_slice::<Value>(line) else {
-        return;
-    };
-    if record.get("type").and_then(Value::as_str) != Some("response_item") {
-        return;
-    }
-    let Some(payload) = record.get("payload").and_then(Value::as_object) else {
-        return;
-    };
-    match payload.get("type").and_then(Value::as_str) {
-        Some("function_call")
-            if payload.get("name").and_then(Value::as_str) == Some("request_user_input") =>
-        {
-            cache.input_pending = true;
+fn observe_input_record(cache: &mut AgentCache, record: &Value) {
+    let p = &record["payload"];
+    match (record["type"].as_str(), p["type"].as_str()) {
+        (Some("response_item"), Some("function_call")) if p["name"] == "request_user_input" => {
+            cache.input_call = p["call_id"].as_str().map(str::to_owned);
         }
-        Some("function_call_output") => {
-            cache.input_pending = false;
+        (Some("response_item"), Some("function_call_output"))
+            if p["call_id"].as_str() == cache.input_call.as_deref() =>
+        {
+            cache.input_call = None;
+        }
+        // 异步询问的工具会立即返回，直到同轮出现用户消息才恢复运行灯效。
+        (Some("event_msg"), Some("item_completed")) => {
+            let item = &p["item"];
+            if item["type"] == "AgentMessage"
+                && item["questions"].as_array().is_some_and(|q| !q.is_empty())
+            {
+                cache.async_question = true;
+            } else if item["type"] == "UserMessage" {
+                cache.async_question = false;
+            }
         }
         _ => {}
     }
 }
 
 /// 只保留任务边界事件，不保留 record/payload 及其中的对话正文。
-fn parse_event(line: &[u8]) -> Option<CompletionEvent> {
-    let record: Value = serde_json::from_slice(line).ok()?;
+fn parse_event(record: &Value) -> Option<CompletionEvent> {
     if record.get("type").and_then(Value::as_str) != Some("event_msg") {
         return None;
     }
@@ -628,7 +646,8 @@ mod tests {
             "interrupted-turn",
             "2026-09-25T04:09:56.120Z",
         );
-        let terminal = parse_event(line.as_bytes()).expect("中断回合必须是终态证据");
+        let terminal =
+            parse_event(&serde_json::from_str(&line).unwrap()).expect("中断回合必须是终态证据");
         let entry = json!({"agents":{"a":{"turn":"interrupted-turn","updated":1790309237.406871}}});
         assert!(completion_is_current(&entry, "a", &terminal));
         let resumed = json!({"agents":{"a":{"turn":"new-turn","updated":1790309900.0}}});
@@ -636,6 +655,38 @@ mod tests {
         assert!(
             parent_current_turn_start(&json!({"turn":"interrupted-turn"}), &terminal).is_none()
         );
+    }
+
+    #[test]
+    fn question_waits_for_its_answer() {
+        let mut cache = AgentCache::new(PathBuf::new());
+        observe_input_record(
+            &mut cache,
+            &json!({"type":"response_item","payload":{
+            "type":"function_call","name":"request_user_input","call_id":"question"}}),
+        );
+        for id in ["other", "question"] {
+            observe_input_record(
+                &mut cache,
+                &json!({"type":"response_item","payload":{
+                "type":"function_call_output","call_id":id}}),
+            );
+            assert_eq!(cache.input_call.is_some(), id == "other");
+        }
+        let item =
+            |v: Value| json!({"type":"event_msg","payload":{"type":"item_completed","item":v}});
+        observe_input_record(
+            &mut cache,
+            &item(json!({"type":"AgentMessage","questions":[{}]})),
+        );
+        observe_input_record(
+            &mut cache,
+            &json!({"type":"response_item","payload":{
+            "type":"function_call_output","call_id":"async"}}),
+        );
+        assert!(cache.async_question);
+        observe_input_record(&mut cache, &item(json!({"type":"UserMessage"})));
+        assert!(!cache.async_question);
     }
 
     #[test]

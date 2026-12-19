@@ -1,6 +1,6 @@
 //! 与现有状态文件兼容；只在业务状态改变时更新时间，避免每次工具调用落盘。
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs};
+use std::collections::BTreeSet;
 
 fn alive(e: &Value) -> bool {
     let Some(pid) = e["owner"][0].as_u64() else {
@@ -9,13 +9,11 @@ fn alive(e: &Value) -> bool {
     let Some(start) = e["owner"][1].as_str() else {
         return false;
     };
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            s.rsplit_once(')')
-                .map(|(_, v)| v.split_whitespace().nth(19).unwrap_or("").to_string())
-        })
-        .is_some_and(|v| v == start)
+    #[cfg(unix)]
+    let actual = crate::proc_identity(pid as u32).map(|(_, t)| t);
+    #[cfg(windows)]
+    let actual = crate::windows::start_time(pid as u32);
+    actual.as_deref() == Some(start)
 }
 fn has_agents(e: &Value) -> bool {
     e["agents"].as_object().is_some_and(|v| !v.is_empty())
