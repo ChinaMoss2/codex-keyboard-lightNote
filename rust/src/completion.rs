@@ -296,6 +296,7 @@ impl CompletionReader {
         };
 
         for (parent, entry) in entries.iter_mut() {
+            self.reconcile_parent(parent, entry);
             self.reconcile_active_agents(entry);
             self.discover_agents(parent, entry);
             let pending = self.agents.get(parent).is_some_and(|cache| {
@@ -319,6 +320,23 @@ impl CompletionReader {
         if entries.is_empty() || self.agents.len() > 2048 {
             self.agents.clear();
         }
+    }
+
+    /// 补偿偶尔缺失的主会话 `Stop`。Codex rollout 仍会写入父回合的
+    /// `task_complete`，但桌面端有时不会再投递对应 Hook。
+    fn reconcile_parent(&mut self, parent: &str, entry: &mut Value) {
+        let Some(event) = self.latest_event(parent) else {
+            return;
+        };
+        if event.kind != EventKind::TaskComplete || !parent_completion_is_current(entry, &event) {
+            return;
+        }
+        entry["state"] = Value::String("done".to_owned());
+        entry["updated"] = Value::from(event.timestamp);
+        entry["event"] = Value::String("HistoryComplete".to_owned());
+        entry
+            .as_object_mut()
+            .map(|object| object.remove("input_pending"));
     }
 
     fn reconcile_active_agents(&mut self, entry: &mut Value) {
@@ -517,6 +535,21 @@ fn completion_is_current(entry: &Value, agent: &str, event: &CompletionEvent) ->
     }
 }
 
+fn parent_completion_is_current(entry: &Value, event: &CompletionEvent) -> bool {
+    if entry.get("state").and_then(Value::as_str) != Some("running")
+        && entry.get("state").and_then(Value::as_str) != Some("waiting")
+    {
+        return false;
+    }
+    let Some(turn) = entry.get("turn").and_then(Value::as_str) else {
+        return false;
+    };
+    if event.turn.as_deref() != Some(turn) {
+        return false;
+    }
+    event.timestamp >= entry.get("updated").and_then(Value::as_f64).unwrap_or(0.0)
+}
+
 /// 从上次确认的换行边界继续读取。半行不前移 offset，等待下一次补全后重读。
 fn read_new_events(cache: &mut AgentCache) -> Option<CompletionEvent> {
     let mut stream = File::open(&cache.rollout_path).ok()?;
@@ -706,6 +739,27 @@ mod tests {
         };
         assert!(!completion_is_current(&entry, "agent", &old));
         assert!(completion_is_current(&entry, "agent", &current));
+    }
+
+    #[test]
+    fn only_current_parent_completion_can_clear_missing_stop() {
+        let entry = json!({"state":"running","turn":"new","updated":20.0});
+        let old = CompletionEvent {
+            kind: EventKind::TaskComplete,
+            turn: Some("old".to_owned()),
+            timestamp: 21.0,
+        };
+        let current = CompletionEvent {
+            kind: EventKind::TaskComplete,
+            turn: Some("new".to_owned()),
+            timestamp: 21.0,
+        };
+        assert!(!parent_completion_is_current(&entry, &old));
+        assert!(parent_completion_is_current(&entry, &current));
+        let waiting = json!({"state":"waiting","turn":"new","updated":20.0});
+        assert!(parent_completion_is_current(&waiting, &current));
+        let newer = json!({"state":"running","turn":"newer","updated":22.0});
+        assert!(!parent_completion_is_current(&newer, &current));
     }
 
     #[test]
